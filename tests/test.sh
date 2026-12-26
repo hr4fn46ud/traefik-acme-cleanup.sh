@@ -45,10 +45,29 @@ case "$1" in
         fi
         ;;
     exec)
-        cat "$ROUTERS_FIXTURE"
+        # Behave like Traefik: 100 routers per page unless requested otherwise.
+        url="${*: -1}"
+        case "$url" in
+            */api/overview)
+                jq --arg fake "${FAKE_ROUTER_TOTAL:-}" \
+                    '{http: {routers: {total: (if $fake == "" then length else ($fake | tonumber) end)}}}' \
+                    "$ROUTERS_FIXTURE"
+                ;;
+            *)
+                page=1
+                per_page=100
+                [[ "$url" =~ [?\&]page=([0-9]+) ]] && page="${BASH_REMATCH[1]}"
+                [[ "$url" =~ per_page=([0-9]+) ]] && per_page="${BASH_REMATCH[1]}"
+                jq --argjson page "$page" --argjson size "$per_page" \
+                    '.[(($page - 1) * $size):($page * $size)]' "$ROUTERS_FIXTURE"
+                ;;
+        esac
         ;;
     stop)
         printf 'false\n' > "$DOCKER_STATE"
+        if [[ -n "${STOP_HOOK:-}" ]]; then
+            bash -c "$STOP_HOOK"
+        fi
         ;;
     start)
         printf 'true\n' > "$DOCKER_STATE"
@@ -100,7 +119,7 @@ assert_contains "$TEST_DIR/help.txt" "Usage:"
 assert_contains "$TEST_DIR/help.txt" "--dry-run"
 assert_contains "$TEST_DIR/help.txt" "TRAEFIK_API_URL"
 
-assert_contains <(bash "$SCRIPT" --version) "1.1.0"
+assert_contains <(bash "$SCRIPT" --version) "1.1.1"
 
 # ------------------------------------------------------------ argument parsing
 
@@ -285,5 +304,141 @@ assert_contains "$case_dir/output.txt" "Cleanup complete"
     || fail "--delete --force left certificates behind"
 assert_contains "$DOCKER_LOG" "start traefik"
 [[ "$(cat "$DOCKER_STATE")" == "true" ]] || fail "Traefik was not restarted"
+
+# -------------------------------------------------------- setting validation
+
+case_dir="$(run_case settings)"
+for setting in PROTECT_WILDCARDS=2 PROTECT_WILDCARDS=01 PROTECT_WILDCARDS=true \
+    KEEP_BACKUPS=abc KEEP_BACKUPS=-1 MAX_REMOVE_PERCENT=101 MAX_REMOVE_PERCENT=x; do
+    expect_failure "$setting" \
+        env "$setting" ACME_FILE="$case_dir/acme.json" bash "$SCRIPT"
+    assert_contains "$TEST_DIR/last-failure.txt" "ERROR: ${setting%%=*} must be"
+done
+
+# --------------------------------------------------------------- router paging
+
+# 1101 routers need two pages; only the last page protects stale.example.com.
+: > "$DOCKER_LOG"
+case_dir="$(run_case paging)"
+jq -n '[range(1100) | {name: "r\(.)@http", rule: "Host(`r\(.).example.com`)"}]
+    + [{name: "z@http", rule: "Host(`stale.example.com`,`active.example.com`,`shared.example.com`)"}]' \
+    > "$case_dir/routers.json"
+ROUTERS_FIXTURE="$case_dir/routers.json" \
+ACME_FILE="$case_dir/acme.json" \
+PRESERVE_FILE="$case_dir/preserve.txt" \
+    bash "$SCRIPT" > "$case_dir/output.txt" 2>&1
+assert_contains "$case_dir/output.txt" "Traefik routers:            1101"
+assert_contains "$case_dir/output.txt" "Orphaned certificates:      0"
+
+expect_failure "incomplete router list" \
+    env FAKE_ROUTER_TOTAL=3 ACME_FILE="$case_dir/acme.json" \
+        PRESERVE_FILE="$case_dir/preserve.txt" bash "$SCRIPT" --delete
+assert_contains "$TEST_DIR/last-failure.txt" "received 2 of 3"
+if grep -q '^stop ' "$DOCKER_LOG"; then
+    fail "Traefik was stopped despite an incomplete router list"
+fi
+
+# --------------------------------------------------------------- removal limit
+
+# One of five certificates is stale, which is exactly 20 percent.
+: > "$DOCKER_LOG"
+case_dir="$(run_case limit)"
+expect_failure "removal limit" \
+    env MAX_REMOVE_PERCENT=19 ACME_FILE="$case_dir/acme.json" \
+        PRESERVE_FILE="$case_dir/preserve.txt" bash "$SCRIPT" --delete
+assert_contains "$TEST_DIR/last-failure.txt" "would remove 1 of 5 certificates"
+if grep -q '^stop ' "$DOCKER_LOG"; then
+    fail "Removal limit was checked after Traefik was stopped"
+fi
+MAX_REMOVE_PERCENT=20 ACME_FILE="$case_dir/acme.json" \
+PRESERVE_FILE="$case_dir/preserve.txt" \
+    bash "$SCRIPT" --delete > "$case_dir/output.txt" 2>&1 \
+    || fail "Removal at the exact limit was refused"
+
+# --------------------------------------- certificate issued just before the stop
+
+case_dir="$(run_case late-certificate)"
+# shellcheck disable=SC2016
+STOP_HOOK='jq ".letsencrypt.Certificates += [{domain: {main: \"new.example.com\"}}]" \
+    "$ACME_FILE" > "$ACME_FILE.x" && mv "$ACME_FILE.x" "$ACME_FILE"' \
+ACME_FILE="$case_dir/acme.json" \
+PRESERVE_FILE="$case_dir/preserve.txt" \
+    bash "$SCRIPT" --delete > "$case_dir/output.txt" 2>&1
+[[ "$(jq '.letsencrypt.Certificates | length' "$case_dir/acme.json")" == "5" ]] \
+    || fail "Wrong certificate count after a late issuance"
+jq -e 'any(.letsencrypt.Certificates[]; .domain.main == "new.example.com")' \
+    "$case_dir/acme.json" >/dev/null || fail "Newly issued certificate was lost"
+jq -e 'any(.letsencrypt.Certificates[]; .domain.main == "new.example.com")' \
+    "$case_dir"/acme.json.bak-* >/dev/null || fail "Backup predates the stop"
+
+# ----------------------------------------------- rollback in the critical phase
+
+expect_rollback() {
+    local description="$1"
+    [[ "$(cat "$DOCKER_STATE")" == "true" ]] \
+        || fail "Traefik stayed stopped: $description"
+    cmp -s "$FIXTURES/acme.json" "$case_dir/acme.json" \
+        || fail "Store was not restored: $description"
+    [[ -z "$(find "$case_dir" -name 'acme.json.tmp.*')" ]] \
+        || fail "Temporary store was left behind: $description"
+}
+
+# Closed terminal: SIGHUP arrives and every message fails to be written.
+case_dir="$(run_case hangup)"
+# shellcheck disable=SC2016
+STOP_HOOK='[[ -e "$ACME_FILE.hup" ]] || { touch "$ACME_FILE.hup"; kill -HUP "$(ps -o ppid= -p "$PPID" | tr -d " ")"; }' \
+ACME_FILE="$case_dir/acme.json" \
+PRESERVE_FILE="$case_dir/preserve.txt" \
+    bash "$SCRIPT" --delete > "$case_dir/output.txt" 2>/dev/full \
+    && fail "Hangup was ignored"
+[[ -e "$case_dir/acme.json.hup" ]] || fail "Hangup was not triggered"
+expect_rollback "hangup without a terminal"
+
+# A command that fails unexpectedly once Traefik is stopped.
+mkdir -p "$TEST_DIR/failing"
+cat > "$TEST_DIR/failing/date" <<'EOF'
+#!/usr/bin/env bash
+exit 5
+EOF
+chmod +x "$TEST_DIR/failing/date"
+case_dir="$(run_case unexpected-error)"
+expect_failure "failing command after the stop" \
+    env PATH="$TEST_DIR/failing:$PATH" ACME_FILE="$case_dir/acme.json" \
+        PRESERVE_FILE="$case_dir/preserve.txt" bash "$SCRIPT" --delete
+expect_rollback "unexpected error before the replacement"
+
+# Interrupt after the store was replaced, while waiting for the restart.
+mkdir -p "$TEST_DIR/interrupting"
+cat > "$TEST_DIR/interrupting/sleep" <<'EOF'
+#!/usr/bin/env bash
+jq '.letsencrypt.Certificates | length' "$ACME_FILE" > "$ACME_FILE.count"
+kill -TERM "$PPID"
+EOF
+chmod +x "$TEST_DIR/interrupting/sleep"
+case_dir="$(run_case late-interrupt)"
+expect_failure "interrupt after the replacement" \
+    env PATH="$TEST_DIR/interrupting:$PATH" ACME_FILE="$case_dir/acme.json" \
+        PRESERVE_FILE="$case_dir/preserve.txt" bash "$SCRIPT" --delete
+[[ "$(cat "$case_dir/acme.json.count")" == "4" ]] \
+    || fail "Interrupt did not arrive after the replacement"
+expect_rollback "interrupt after the replacement"
+
+# --------------------------------------------------- temporary key permissions
+
+mkdir -p "$TEST_DIR/recording"
+cat > "$TEST_DIR/recording/chown" <<'EOF'
+#!/usr/bin/env bash
+ls -l "${@: -1}" | cut -c1-10 > "$ACME_FILE.mode"
+EOF
+chmod +x "$TEST_DIR/recording/chown"
+case_dir="$(run_case permissions)"
+(
+    umask 022
+    PATH="$TEST_DIR/recording:$PATH" ACME_FILE="$case_dir/acme.json" \
+    PRESERVE_FILE="$case_dir/preserve.txt" \
+        bash "$SCRIPT" --delete > "$case_dir/output.txt" 2>&1
+)
+[[ "$(cat "$case_dir/acme.json.mode")" == "-rw-------" ]] \
+    || fail "Temporary store was readable by other users"
 
 echo "PASS: all tests"

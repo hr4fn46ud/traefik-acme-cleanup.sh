@@ -2,6 +2,32 @@
 
 All notable changes to this project are documented here.
 
+## [1.1.1] - 2026-12-26
+
+### Fixed
+
+- **Active certificates could be deleted with more than 100 routers.** Traefik's
+  API returns 100 routers per page by default and only the first page was read.
+  All pages are now read and checked against Traefik's own router total; an
+  incomplete list aborts the run.
+- Traefik could stay stopped after a closed SSH session or an unexpected
+  command failure. Restoring the store and restarting Traefik now happens on
+  every exit from the critical phase, even when no terminal is left.
+- `PROTECT_WILDCARDS` values such as `2` or `01` were reported as "on" without
+  protecting anything. Invalid values for `PROTECT_WILDCARDS` and `KEEP_BACKUPS`
+  are now rejected.
+- The temporary copy beside `acme.json` was briefly readable by other users.
+- Certificates issued between the report and the stop of Traefik were lost. The
+  backup and the cleaned store are now created after the stop, and exactly the
+  reported certificates are removed.
+
+### Changed
+
+- `--delete` refuses to remove more than 30 percent of the store. Adjust the
+  limit with `MAX_REMOVE_PERCENT` or override it with `--force`.
+- Traefik is stopped slightly longer, because the backup and the cleaned store
+  are created during the stop.
+
 ## [1.1.0] - 2026-11-21
 
 ### Added

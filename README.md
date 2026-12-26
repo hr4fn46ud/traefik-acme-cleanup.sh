@@ -3,9 +3,13 @@
 `traefik-acme-cleanup.sh` removes stale certificates from Traefik's standard
 ACME store in a Pangolin Docker deployment. It is conservative by design: the
 default mode only reports findings, deletion requires an explicit `--delete`,
-and the script refuses to remove every certificate in the store.
+and the script refuses to remove an unusually large share of the store.
 
-Current version: **1.1.0**
+> **Upgrade from 1.1.0 or older before using `--delete`.** Those versions read
+> only the first 100 Traefik routers and can delete active certificates in
+> larger deployments.
+
+Current version: **1.1.1**
 
 ## The problem
 
@@ -26,7 +30,8 @@ The original cleanup script compared the certificates in Traefik's normal
 Let's Encrypt resolver with the hostnames currently exposed by Traefik. This
 version retains that approach and makes the workflow safer:
 
-1. Query the running Traefik container's internal HTTP API.
+1. Query the running Traefik container's internal HTTP API and verify that the
+   router list is complete.
 2. Extract concrete names from active `Host()` router rules.
 3. Add names from an administrator-managed preserve file.
 4. Keep certificates that contain a wildcard name, unless wildcard protection
@@ -34,8 +39,8 @@ version retains that approach and makes the workflow safer:
 5. Mark a certificate as orphaned only if **none** of its main or SAN names is
    active, preserved, or (by default) a wildcard.
 6. Report the result in dry-run mode.
-7. In delete mode, back up the store, build and validate a cleaned copy, stop
-   Traefik, replace the store atomically, validate again, and restart Traefik.
+7. In delete mode, stop Traefik, back up the store, build and validate a cleaned
+   copy, replace the store atomically, validate again, and restart Traefik.
 
 This cleanup is permanent only when the obsolete Pangolin resource or Traefik
 router has already been removed. If the router still exists, Traefik may simply
@@ -67,13 +72,16 @@ Usage: traefik-acme-cleanup.sh [OPTIONS]
 Options:
   -d, --delete     Remove the reviewed orphaned certificates
   -n, --dry-run    Report only, change nothing (default)
-      --force      With --delete: also allow removing ALL certificates
+      --force      With --delete: ignore MAX_REMOVE_PERCENT and also allow
+                   removing ALL certificates
   -h, --help       Show this help and exit
   -V, --version    Show the version and exit
 ```
 
-`--force` is only accepted together with `--delete`. It overrides the safety
-abort that would otherwise prevent removing every certificate in the store.
+`--force` is only accepted together with `--delete`. It overrides both the
+`MAX_REMOVE_PERCENT` limit and the safety abort that would otherwise prevent
+removing every certificate in the store. If a long overdue cleanup exceeds the
+limit, prefer raising `MAX_REMOVE_PERCENT` after reviewing the dry run.
 
 Environment overrides:
 
@@ -85,6 +93,7 @@ Environment overrides:
 | `TRAEFIK_API_URL`   | `http://127.0.0.1:8080`                          | Traefik internal API base URL |
 | `PROTECT_WILDCARDS` | `1`                                              | Keep wildcard certificates automatically |
 | `KEEP_BACKUPS`      | `0`                                              | Timestamped backups to keep, `0` keeps all |
+| `MAX_REMOVE_PERCENT` | `30`                                            | Largest share of the store that `--delete` may remove without `--force` |
 
 ## Requirements
 
@@ -195,21 +204,21 @@ still served.
 - Keeps certificates that contain a wildcard name, unless
   `PROTECT_WILDCARDS=0` is set explicitly
 - Requires a running Traefik container and a non-empty router list
+- Reads all pages of the router list and aborts if it is incomplete
 - Aborts when no concrete `Host()` names can be discovered
-- Uses a single shared filter for both the report and the store generation,
-  so the report can never disagree with what is actually removed
+- Removes exactly the reported certificates; certificates issued in the
+  meantime are kept
 - Validates the source, generated, and installed JSON
 - Keeps a multi-name certificate if at least one main/SAN name is protected
-- Refuses to remove all certificates unless `--delete --force` is given
-- Creates a timestamped backup before stopping Traefik
+- Refuses to remove more than `MAX_REMOVE_PERCENT` of the store, or all of it,
+  unless `--delete --force` is given
+- Creates a timestamped backup after stopping Traefik, so it is up to date
+- Creates temporary files readable by the owner only
 - Preserves the original owner and file mode
 - Flushes the candidate store (`sync`) before the atomic rename
 - Uses a same-filesystem temporary file and atomic rename
-- Restores the backup and attempts to restart Traefik if installation,
-  validation, or startup fails
-- Handles `SIGINT`, `SIGTERM` and `SIGHUP` during the critical phase: the
-  backup is restored and Traefik is restarted instead of leaving the
-  deployment stopped
+- Restores the backup and attempts to restart Traefik on every failure or
+  interruption of the critical phase, including a closed SSH session
 - Optionally prunes old backups via `KEEP_BACKUPS`
 - Never writes to additional custom-resolver ACME stores
 
@@ -311,6 +320,21 @@ Check that `wget` exists in the container and that the Traefik API/dashboard is
 enabled on the expected internal entry point. The API need not be public. If
 the internal entry point uses a different port, set `TRAEFIK_API_URL`
 accordingly.
+
+### `Incomplete router list`
+
+Traefik reported a different number of routers than it returned, usually
+because its configuration changed during the query. Run the script again.
+
+### `Cleanup would remove ... more than 30%`
+
+First check that the reported certificates are really obsolete. Traefik may
+know only a few routers if it started while Pangolin was unavailable. If the
+list is correct, raise the limit for this run:
+
+```bash
+sudo MAX_REMOVE_PERCENT=60 ./traefik-acme-cleanup.sh --delete
+```
 
 ### `No active Host() domains were detected`
 

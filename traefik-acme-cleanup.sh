@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-readonly VERSION="1.1.0"
+# Every file created here may contain private keys.
+umask 077
+
+readonly VERSION="1.1.1"
 readonly PROGRAM_NAME="traefik-acme-cleanup.sh"
 
 # Defaults match a standard Pangolin installation. Environment overrides are
@@ -17,6 +20,10 @@ readonly TRAEFIK_API_BASE="${TRAEFIK_API_URL:-http://127.0.0.1:8080}"
 readonly PROTECT_WILDCARDS="${PROTECT_WILDCARDS:-1}"
 # Timestamped backups to keep after successful delete runs. "0" keeps all.
 readonly KEEP_BACKUPS="${KEEP_BACKUPS:-0}"
+# Refuse to remove more than this share of the store without --force.
+readonly MAX_REMOVE_PERCENT="${MAX_REMOVE_PERCENT:-30}"
+# Routers requested per API page. Traefik returns only 100 by default.
+readonly ROUTERS_PER_PAGE=1000
 
 usage() {
     cat <<EOF
@@ -29,7 +36,8 @@ use --delete only after reviewing the reported certificates.
 Options:
   -d, --delete     Remove the reviewed orphaned certificates
   -n, --dry-run    Report only, change nothing (default)
-      --force      With --delete: also allow removing ALL certificates
+      --force      With --delete: ignore MAX_REMOVE_PERCENT and also allow
+                   removing ALL certificates
   -h, --help       Show this help and exit
   -V, --version    Show the version and exit
 
@@ -44,6 +52,8 @@ Environment overrides:
   PROTECT_WILDCARDS   Keep wildcard certificates automatically, 1 or 0
                       (default: 1)
   KEEP_BACKUPS        Timestamped backups to keep, 0 keeps all (default: 0)
+  MAX_REMOVE_PERCENT  Largest share of the store, 0 to 100, that --delete
+                      may remove without --force (default: 30)
 EOF
 }
 
@@ -70,42 +80,72 @@ if (( FORCE )) && [[ "$MODE" != "delete" ]]; then
     exit 1
 fi
 
+if [[ ! "$PROTECT_WILDCARDS" =~ ^[01]$ ]]; then
+    printf 'ERROR: PROTECT_WILDCARDS must be 0 or 1, got: %s\n' "$PROTECT_WILDCARDS" >&2
+    exit 1
+fi
+if [[ ! "$KEEP_BACKUPS" =~ ^(0|[1-9][0-9]{0,5})$ ]]; then
+    printf 'ERROR: KEEP_BACKUPS must be a whole number, got: %s\n' "$KEEP_BACKUPS" >&2
+    exit 1
+fi
+if [[ ! "$MAX_REMOVE_PERCENT" =~ ^(0|[1-9][0-9]?|100)$ ]]; then
+    printf 'ERROR: MAX_REMOVE_PERCENT must be 0 to 100, got: %s\n' "$MAX_REMOVE_PERCENT" >&2
+    exit 1
+fi
+
 WORK_DIR="$(mktemp -d)"
 INSTALL_CANDIDATE=""
-# State flags for safe signal handling during the critical write phase.
+BACKUP=""
+# State flags for the rollback during the critical write phase.
 TRAEFIK_STOPPED=0
 STORE_REPLACED=0
 
-cleanup() {
+# Return to the original store and a running Traefik. Called only from the EXIT
+# trap, so it covers signals, reported errors and unexpected command failures.
+rollback() {
+    if (( STORE_REPLACED )); then
+        echo "Restoring the backup..." >&2
+    fi
+    # An interrupted "docker stop" may still be in progress, and a running
+    # Traefik would overwrite a restored store. Wait until it is really down.
+    docker stop "$TRAEFIK_CONTAINER" >/dev/null 2>&1
+
+    if (( STORE_REPLACED )); then
+        INSTALL_CANDIDATE="${ACME_FILE}.tmp.$$"
+        if ! cp -a -- "$BACKUP" "$INSTALL_CANDIDATE" \
+            || ! mv -f -- "$INSTALL_CANDIDATE" "$ACME_FILE"; then
+            printf 'CRITICAL: Backup restoration failed. Backup: %s\n' "$BACKUP" >&2
+        fi
+    fi
+
+    echo "Starting Traefik..." >&2
+    if ! docker start "$TRAEFIK_CONTAINER" >/dev/null 2>&1; then
+        echo "CRITICAL: Traefik could not be restarted." >&2
+    fi
+}
+
+on_exit() {
+    local status=$?
+    # The terminal may be gone (closed SSH session). Neither a failing message
+    # nor a further signal may prevent the rollback.
+    set +e
+    trap '' INT TERM HUP PIPE
+    if (( TRAEFIK_STOPPED )); then
+        rollback
+    fi
     rm -rf -- "$WORK_DIR"
     if [[ -n "$INSTALL_CANDIDATE" ]]; then
         rm -f -- "$INSTALL_CANDIDATE"
     fi
+    exit "$status"
 }
 
-# Restore a consistent state when the script is interrupted between stopping
-# Traefik and finishing the validated restart. After this handler exits, the
-# EXIT trap removes the temporary working directory as usual.
 signal_handler() {
-    local signal_name="$1"
-    printf '\nWARNING: Received SIG%s; exiting safely.\n' "$signal_name" >&2
-
-    if (( STORE_REPLACED )); then
-        echo "The ACME store had been replaced; restoring the backup..." >&2
-        if ! cp -a -- "$BACKUP" "$ACME_FILE"; then
-            printf 'CRITICAL: Backup restoration failed. Backup: %s\n' "$BACKUP" >&2
-        fi
-    fi
-    if (( TRAEFIK_STOPPED )); then
-        echo "Starting Traefik..." >&2
-        if ! docker start "$TRAEFIK_CONTAINER" >/dev/null; then
-            echo "CRITICAL: Traefik could not be restarted." >&2
-        fi
-    fi
+    printf '\nWARNING: Received SIG%s; exiting safely.\n' "$1" >&2 || true
     exit 1
 }
 
-trap cleanup EXIT
+trap on_exit EXIT
 trap 'signal_handler INT' INT
 trap 'signal_handler TERM' TERM
 trap 'signal_handler HUP' HUP
@@ -114,8 +154,12 @@ readonly ACTIVE="$WORK_DIR/active-domains.txt"
 readonly ACTIVE_JSON="$WORK_DIR/active-domains.json"
 readonly NEW_ACME="$WORK_DIR/acme.json.new"
 readonly ROUTERS_FILE="$WORK_DIR/routers.json"
+readonly ROUTER_PAGES="$WORK_DIR/router-pages.json"
+readonly OVERVIEW_FILE="$WORK_DIR/overview.json"
+readonly ORPHANS="$WORK_DIR/orphans.json"
 readonly PRESERVED_DOMAINS="$WORK_DIR/preserve-domains.txt"
 readonly ROUTERS_URL="${TRAEFIK_API_BASE%/}/api/http/routers"
+readonly OVERVIEW_URL="${TRAEFIK_API_BASE%/}/api/overview"
 
 echo "Pangolin / Traefik ACME Cleanup v$VERSION"
 echo "========================================"
@@ -158,22 +202,43 @@ fi
 
 echo "Reading active Traefik routers..."
 
-if ! docker exec "$TRAEFIK_CONTAINER" \
-        wget -qO- "$ROUTERS_URL" \
-        > "$ROUTERS_FILE"; then
-    echo "ERROR: Unable to query the Traefik API inside the container." >&2
-    echo "       Check that the container provides wget and that the internal" >&2
-    printf '       API listens on:\n         %s\n' "$ROUTERS_URL" >&2
+api_get() {
+    if ! docker exec "$TRAEFIK_CONTAINER" wget -qO- "$1"; then
+        echo "ERROR: Unable to query the Traefik API inside the container." >&2
+        echo "       Check that the container provides wget and that the internal" >&2
+        printf '       API listens on:\n         %s\n' "$1" >&2
+        exit 1
+    fi
+}
+
+# The router list is paginated. A missing page would make active certificates
+# look orphaned, so the result is checked against Traefik's own router total.
+api_get "$OVERVIEW_URL" > "$OVERVIEW_FILE"
+if ! ROUTER_TOTAL="$(jq -er '.http.routers.total | numbers' "$OVERVIEW_FILE" 2>/dev/null)"; then
+    echo "ERROR: The Traefik API did not report a router total." >&2
     exit 1
 fi
+readonly ROUTER_TOTAL
 
-if ! jq -e 'type == "array"' "$ROUTERS_FILE" >/dev/null 2>&1; then
+: > "$ROUTER_PAGES"
+for (( page = 1; (page - 1) * ROUTERS_PER_PAGE < ROUTER_TOTAL; page++ )); do
+    api_get "$ROUTERS_URL?page=$page&per_page=$ROUTERS_PER_PAGE" >> "$ROUTER_PAGES"
+done
+
+if ! jq -es 'all(.[]; type == "array")' "$ROUTER_PAGES" >/dev/null 2>&1; then
     echo "ERROR: The Traefik API did not return a JSON array." >&2
     exit 1
 fi
+jq -s 'add // [] | unique_by(.name)' "$ROUTER_PAGES" > "$ROUTERS_FILE"
 
 ROUTER_COUNT="$(jq 'length' "$ROUTERS_FILE")"
 readonly ROUTER_COUNT
+if (( ROUTER_COUNT != ROUTER_TOTAL )); then
+    printf 'ERROR: Incomplete router list: received %s of %s; cleanup aborted.\n' \
+        "$ROUTER_COUNT" "$ROUTER_TOTAL" >&2
+    echo "       The configuration may just have changed. Please try again." >&2
+    exit 1
+fi
 if (( ROUTER_COUNT == 0 )); then
     echo "ERROR: Traefik reports zero routers; cleanup aborted." >&2
     exit 1
@@ -247,8 +312,8 @@ readonly CERT_COUNT
 
 # A certificate is kept when at least one of its main/SAN names is active or
 # manually preserved, or - unless wildcard protection is disabled - when it
-# contains a wildcard name. The same filter is used for the report and for the
-# generated store, so the two can never disagree.
+# contains a wildcard name. The certificates rejected here are reported, and
+# exactly those are removed later.
 # The dollar-prefixed identifiers below belong to jq, not to the shell.
 # shellcheck disable=SC2016
 readonly KEEP_FILTER='
@@ -270,12 +335,11 @@ WILDCARD_COUNT="$(
 )"
 readonly WILDCARD_COUNT
 
-ORPHAN_COUNT="$(
-    jq --slurpfile active "$ACTIVE_JSON" \
-        --arg wildcards "$PROTECT_WILDCARDS" \
-        "[.letsencrypt.Certificates[] | select(($KEEP_FILTER) | not)] | length" \
-        "$ACME_FILE"
-)"
+jq --slurpfile active "$ACTIVE_JSON" \
+    --arg wildcards "$PROTECT_WILDCARDS" \
+    "[.letsencrypt.Certificates[] | select(($KEEP_FILTER) | not) | .domain]" \
+    "$ACME_FILE" > "$ORPHANS"
+ORPHAN_COUNT="$(jq 'length' "$ORPHANS")"
 readonly ORPHAN_COUNT
 
 echo
@@ -319,15 +383,18 @@ echo "---------------------"
 if (( ORPHAN_COUNT == 0 )); then
     echo "None."
 else
-    jq -r --slurpfile active "$ACTIVE_JSON" \
-        --arg wildcards "$PROTECT_WILDCARDS" "
-        .letsencrypt.Certificates[]
-        | select(($KEEP_FILTER) | not)
-        | if ((.domain.sans // []) | length) > 0
-          then \"\(.domain.main) [SANs: \(.domain.sans | join(\", \"))]\"
-          else .domain.main
+    jq -r '
+        .[]
+        | if ((.sans // []) | length) > 0
+          then "\(.main) [SANs: \(.sans | join(", "))]"
+          else .main
           end
-    " "$ACME_FILE" | sort
+    ' "$ORPHANS" | sort
+fi
+
+OVER_LIMIT=0
+if (( ORPHAN_COUNT * 100 > CERT_COUNT * MAX_REMOVE_PERCENT )); then
+    OVER_LIMIT=1
 fi
 
 if [[ "$MODE" == "dry-run" ]]; then
@@ -339,6 +406,11 @@ if [[ "$MODE" == "dry-run" ]]; then
         echo
         echo "After reviewing the list, remove these certificates with:"
         echo "  sudo ./$PROGRAM_NAME --delete"
+        if (( OVER_LIMIT )); then
+            echo
+            echo "NOTE: This is more than $MAX_REMOVE_PERCENT% of the store. --delete will refuse"
+            echo "unless MAX_REMOVE_PERCENT is raised or --force is given."
+        fi
     fi
     exit 0
 fi
@@ -359,15 +431,39 @@ if (( ORPHAN_COUNT >= CERT_COUNT )) && (( ! FORCE )); then
     exit 1
 fi
 
-readonly EXPECTED_COUNT=$(( CERT_COUNT - ORPHAN_COUNT ))
+# A large share of orphans often means incomplete routers, for example when
+# Traefik started while Pangolin was unavailable.
+if (( OVER_LIMIT )) && (( ! FORCE )); then
+    printf 'ERROR: Cleanup would remove %s of %s certificates, more than %s%%; safety abort.\n' \
+        "$ORPHAN_COUNT" "$CERT_COUNT" "$MAX_REMOVE_PERCENT" >&2
+    echo "       If the list is correct, raise MAX_REMOVE_PERCENT or use --force." >&2
+    exit 1
+fi
 
+fail() {
+    printf '\nERROR: %s\n' "$1" >&2
+    exit 1
+}
+
+# From here on, every exit runs the rollback until the flags are cleared.
+echo
+echo "Stopping Traefik..."
+trap 'signal_handler PIPE' PIPE
+TRAEFIK_STOPPED=1
+if ! docker stop "$TRAEFIK_CONTAINER" >/dev/null; then
+    fail "Traefik could not be stopped; the ACME store was not changed."
+fi
+
+# Traefik may have written the store since the report, so the backup and the
+# cleaned copy are created only now that it is stopped.
 ORIGINAL_OWNER="$(stat -c '%u:%g' "$ACME_FILE")"
 readonly ORIGINAL_OWNER
 ORIGINAL_MODE="$(stat -c '%a' "$ACME_FILE")"
 readonly ORIGINAL_MODE
 TIMESTAMP="$(date +%Y%m%d-%H%M%S)"
 readonly TIMESTAMP
-readonly BACKUP="${ACME_FILE}.bak-${TIMESTAMP}"
+BACKUP="${ACME_FILE}.bak-${TIMESTAMP}"
+readonly BACKUP
 
 echo
 printf 'Creating backup:\n  %s\n' "$BACKUP"
@@ -375,53 +471,33 @@ cp -a -- "$ACME_FILE" "$BACKUP"
 
 echo
 echo "Generating cleaned ACME store..."
-jq --slurpfile active "$ACTIVE_JSON" \
-    --arg wildcards "$PROTECT_WILDCARDS" "
-    .letsencrypt.Certificates |= map(select($KEEP_FILTER))
-" "$ACME_FILE" > "$NEW_ACME"
+# Remove only what was reported. Certificates issued since then are kept.
+# shellcheck disable=SC2016
+readonly REPORTED_FILTER='.domain as $domain | any($orphans[0][]; . == $domain)'
+BEFORE_COUNT="$(jq '.letsencrypt.Certificates | length' "$BACKUP")"
+readonly BEFORE_COUNT
+REMOVE_COUNT="$(
+    jq --slurpfile orphans "$ORPHANS" \
+        "[.letsencrypt.Certificates[] | select($REPORTED_FILTER)] | length" \
+        "$BACKUP"
+)"
+readonly REMOVE_COUNT
+readonly EXPECTED_COUNT=$(( BEFORE_COUNT - REMOVE_COUNT ))
 
-if ! jq empty "$NEW_ACME" 2>/dev/null; then
-    echo "ERROR: The generated ACME store is invalid JSON." >&2
-    exit 1
-fi
+jq --slurpfile orphans "$ORPHANS" \
+    ".letsencrypt.Certificates |= map(select(($REPORTED_FILTER) | not))" \
+    "$BACKUP" > "$NEW_ACME"
 
 NEW_COUNT="$(jq '.letsencrypt.Certificates | length' "$NEW_ACME")"
 readonly NEW_COUNT
 if (( NEW_COUNT != EXPECTED_COUNT )); then
-    printf 'ERROR: Certificate count validation failed. Expected %s, got %s.\n' \
-        "$EXPECTED_COUNT" "$NEW_COUNT" >&2
-    exit 1
+    fail "Certificate count validation failed. Expected $EXPECTED_COUNT, got $NEW_COUNT."
 fi
 
 echo
 echo "Validation successful:"
 printf "  Before:  %s\n  Remove:  %s\n  After:   %s\n" \
-    "$CERT_COUNT" "$ORPHAN_COUNT" "$NEW_COUNT"
-
-restore_and_restart() {
-    local reason="$1"
-    echo
-    printf 'ERROR: %s\n' "$reason" >&2
-    echo "Restoring the backup..." >&2
-
-    if ! cp -a -- "$BACKUP" "$ACME_FILE"; then
-        printf 'CRITICAL: Backup restoration failed. Backup: %s\n' "$BACKUP" >&2
-    fi
-
-    echo "Starting Traefik..." >&2
-    if ! docker start "$TRAEFIK_CONTAINER" >/dev/null; then
-        echo "CRITICAL: Traefik could not be restarted." >&2
-    fi
-    exit 1
-}
-
-echo
-echo "Stopping Traefik..."
-TRAEFIK_STOPPED=1
-if ! docker stop "$TRAEFIK_CONTAINER" >/dev/null; then
-    echo "ERROR: Traefik could not be stopped; the ACME store was not changed." >&2
-    exit 1
-fi
+    "$BEFORE_COUNT" "$REMOVE_COUNT" "$NEW_COUNT"
 
 # Prepare permissions before the atomic rename, so a partial copy never becomes
 # the live store. The candidate resides on the same filesystem as acme.json.
@@ -429,35 +505,36 @@ INSTALL_CANDIDATE="${ACME_FILE}.tmp.$$"
 if ! cp -- "$NEW_ACME" "$INSTALL_CANDIDATE" \
     || ! chown "$ORIGINAL_OWNER" "$INSTALL_CANDIDATE" \
     || ! chmod "$ORIGINAL_MODE" "$INSTALL_CANDIDATE"; then
-    restore_and_restart "The cleaned ACME store could not be installed."
+    fail "The cleaned ACME store could not be installed."
 fi
 # Best-effort durability before the atomic rename. On systems whose sync(1)
 # ignores file operands this is a no-op that must not fail the installation.
 sync "$INSTALL_CANDIDATE" 2>/dev/null || true
+# Set the flag first: restoring an unchanged store is harmless, missing a
+# replaced one is not.
+STORE_REPLACED=1
 if ! mv -f -- "$INSTALL_CANDIDATE" "$ACME_FILE"; then
-    restore_and_restart "The cleaned ACME store could not be installed."
+    fail "The cleaned ACME store could not be installed."
 fi
 INSTALL_CANDIDATE=""
-STORE_REPLACED=1
 
-if ! jq empty "$ACME_FILE" 2>/dev/null; then
-    restore_and_restart "Final ACME store validation failed."
+if ! FINAL_COUNT="$(jq '.letsencrypt.Certificates | length' "$ACME_FILE" 2>/dev/null)"; then
+    fail "Final ACME store validation failed."
 fi
-
-FINAL_COUNT="$(jq '.letsencrypt.Certificates | length' "$ACME_FILE")"
 readonly FINAL_COUNT
 if (( FINAL_COUNT != EXPECTED_COUNT )); then
-    restore_and_restart "The final certificate count is incorrect."
+    fail "The final certificate count is incorrect."
 fi
 
+echo
 echo "Starting Traefik..."
 if ! docker start "$TRAEFIK_CONTAINER" >/dev/null; then
-    restore_and_restart "Traefik did not start with the cleaned ACME store."
+    fail "Traefik did not start with the cleaned ACME store."
 fi
 
 sleep 3
 if [[ "$(docker inspect -f '{{.State.Running}}' "$TRAEFIK_CONTAINER")" != "true" ]]; then
-    restore_and_restart "Traefik is not running after restart."
+    fail "Traefik is not running after restart."
 fi
 
 # The new store is installed and validated; late interrupts no longer roll back.
@@ -482,8 +559,8 @@ fi
 echo
 echo "Cleanup complete"
 echo "================"
-printf "Before:     %s certificates\n" "$CERT_COUNT"
-printf "Removed:    %s certificates\n" "$ORPHAN_COUNT"
+printf "Before:     %s certificates\n" "$BEFORE_COUNT"
+printf "Removed:    %s certificates\n" "$REMOVE_COUNT"
 printf "Remaining:  %s certificates\n" "$FINAL_COUNT"
 printf "\nBackup:\n  %s\n" "$BACKUP"
 printf "\nPreserve file:\n  %s\n" "$PRESERVE_FILE"
