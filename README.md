@@ -386,6 +386,14 @@ If ShellCheck is installed:
 shellcheck traefik-acme-cleanup.sh tests/test.sh
 ```
 
+### Releasing
+
+Releases are created by GitHub Actions. Update `VERSION` in the script, the
+version in this README and in `tests/test.sh`, and add a matching section to
+`CHANGELOG.md`. Once this reaches `main` and the checks pass, the tag and the
+release are published with the changelog section as release notes. Pushes
+without a new version do not create a release.
+
 ## License
 
 Released under the [MIT License](LICENSE).
