@@ -1,6 +1,6 @@
 # Keep certificates for these names even when no current Traefik Host() router
-# references them. Enter one exact DNS name per line. Blank lines and lines
-# beginning with # are ignored.
+# references them. Enter one exact DNS name per line. Blank lines and
+# everything after a # are ignored.
 #
 # Examples:
 # admin.example.com

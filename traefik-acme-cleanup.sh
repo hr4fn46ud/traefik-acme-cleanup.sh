@@ -4,12 +4,12 @@ set -Eeuo pipefail
 # Every file created here may contain private keys.
 umask 077
 
-readonly VERSION="1.1.1"
+readonly VERSION="1.1.2"
 readonly PROGRAM_NAME="traefik-acme-cleanup.sh"
 
 # Defaults match a standard Pangolin installation. Environment overrides are
 # useful for non-standard deployments and automated tests.
-readonly ACME_FILE="${ACME_FILE:-/opt/pangolin/config/letsencrypt/acme.json}"
+ACME_FILE="${ACME_FILE:-/opt/pangolin/config/letsencrypt/acme.json}"
 readonly PRESERVE_FILE="${PRESERVE_FILE:-/opt/pangolin/traefik-admin-preserve.txt}"
 readonly TRAEFIK_CONTAINER="${TRAEFIK_CONTAINER:-traefik}"
 readonly TRAEFIK_API_BASE="${TRAEFIK_API_URL:-http://127.0.0.1:8080}"
@@ -24,6 +24,8 @@ readonly KEEP_BACKUPS="${KEEP_BACKUPS:-0}"
 readonly MAX_REMOVE_PERCENT="${MAX_REMOVE_PERCENT:-30}"
 # Routers requested per API page. Traefik returns only 100 by default.
 readonly ROUTERS_PER_PAGE=1000
+# Checks for a responding Traefik API after the restart, two seconds apart.
+readonly READY_ATTEMPTS=30
 
 usage() {
     cat <<EOF
@@ -44,7 +46,7 @@ Options:
 Environment overrides:
   ACME_FILE           ACME store to clean
                       (default: /opt/pangolin/config/letsencrypt/acme.json)
-  PRESERVE_FILE       Manually protected domains
+  PRESERVE_FILE       Manually protected domains, required for --delete
                       (default: /opt/pangolin/traefik-admin-preserve.txt)
   TRAEFIK_CONTAINER   Traefik container name (default: traefik)
   TRAEFIK_API_URL     Traefik internal API base URL
@@ -153,12 +155,13 @@ trap 'signal_handler HUP' HUP
 readonly ACTIVE="$WORK_DIR/active-domains.txt"
 readonly ACTIVE_JSON="$WORK_DIR/active-domains.json"
 readonly NEW_ACME="$WORK_DIR/acme.json.new"
+readonly OTHER_NAMES="$WORK_DIR/other-names.txt"
 readonly ROUTERS_FILE="$WORK_DIR/routers.json"
+readonly TCP_ROUTERS_FILE="$WORK_DIR/tcp-routers.json"
 readonly ROUTER_PAGES="$WORK_DIR/router-pages.json"
 readonly OVERVIEW_FILE="$WORK_DIR/overview.json"
 readonly ORPHANS="$WORK_DIR/orphans.json"
 readonly PRESERVED_DOMAINS="$WORK_DIR/preserve-domains.txt"
-readonly ROUTERS_URL="${TRAEFIK_API_BASE%/}/api/http/routers"
 readonly OVERVIEW_URL="${TRAEFIK_API_BASE%/}/api/overview"
 
 echo "Pangolin / Traefik ACME Cleanup v$VERSION"
@@ -166,7 +169,7 @@ echo "========================================"
 echo
 
 # Check host-side requirements.
-for command_name in docker jq grep sed sort stat wc cp chmod chown date mv tr mktemp rm sleep; do
+for command_name in docker jq grep sed sort stat wc cp chmod chown date mv tr mktemp readlink rm sleep; do
     if ! command -v "$command_name" >/dev/null 2>&1; then
         echo "ERROR: Required command not found: $command_name" >&2
         exit 1
@@ -177,6 +180,11 @@ if [[ ! -f "$ACME_FILE" ]]; then
     printf 'ERROR: ACME store not found:\n       %s\n' "$ACME_FILE" >&2
     exit 1
 fi
+
+# Work on the real file. Replacing a symlink would leave the actual store
+# untouched, and its backup would only be another link.
+ACME_FILE="$(readlink -f -- "$ACME_FILE")"
+readonly ACME_FILE
 
 if ! jq empty "$ACME_FILE" 2>/dev/null; then
     echo "ERROR: The existing ACME store is not valid JSON." >&2
@@ -211,48 +219,67 @@ api_get() {
     fi
 }
 
-# The router list is paginated. A missing page would make active certificates
-# look orphaned, so the result is checked against Traefik's own router total.
 api_get "$OVERVIEW_URL" > "$OVERVIEW_FILE"
-if ! ROUTER_TOTAL="$(jq -er '.http.routers.total | numbers' "$OVERVIEW_FILE" 2>/dev/null)"; then
-    echo "ERROR: The Traefik API did not report a router total." >&2
-    exit 1
-fi
-readonly ROUTER_TOTAL
 
-: > "$ROUTER_PAGES"
-for (( page = 1; (page - 1) * ROUTERS_PER_PAGE < ROUTER_TOTAL; page++ )); do
-    api_get "$ROUTERS_URL?page=$page&per_page=$ROUTERS_PER_PAGE" >> "$ROUTER_PAGES"
-done
+# Write all routers of one protocol ("http" or "tcp") to a file. The router
+# list is paginated. A missing page would make active certificates look
+# orphaned, so the result is checked against Traefik's own router total.
+fetch_routers() {
+    local protocol="$1" target="$2" total count page
+    if ! total="$(jq -er --arg protocol "$protocol" \
+        '.[$protocol].routers.total | numbers' "$OVERVIEW_FILE" 2>/dev/null)"; then
+        printf 'ERROR: The Traefik API did not report a %s router total.\n' "$protocol" >&2
+        exit 1
+    fi
 
-if ! jq -es 'all(.[]; type == "array")' "$ROUTER_PAGES" >/dev/null 2>&1; then
-    echo "ERROR: The Traefik API did not return a JSON array." >&2
-    exit 1
-fi
-jq -s 'add // [] | unique_by(.name)' "$ROUTER_PAGES" > "$ROUTERS_FILE"
+    : > "$ROUTER_PAGES"
+    for (( page = 1; (page - 1) * ROUTERS_PER_PAGE < total; page++ )); do
+        api_get "${TRAEFIK_API_BASE%/}/api/$protocol/routers?page=$page&per_page=$ROUTERS_PER_PAGE" \
+            >> "$ROUTER_PAGES"
+    done
+
+    if ! jq -es 'all(.[]; type == "array")' "$ROUTER_PAGES" >/dev/null 2>&1; then
+        echo "ERROR: The Traefik API did not return a JSON array." >&2
+        exit 1
+    fi
+    jq -s 'add // [] | unique_by(.name)' "$ROUTER_PAGES" > "$target"
+
+    count="$(jq 'length' "$target")"
+    if (( count != total )); then
+        printf 'ERROR: Incomplete %s router list: received %s of %s; cleanup aborted.\n' \
+            "$protocol" "$count" "$total" >&2
+        echo "       The configuration may just have changed. Please try again." >&2
+        exit 1
+    fi
+}
+
+fetch_routers http "$ROUTERS_FILE"
+fetch_routers tcp "$TCP_ROUTERS_FILE"
 
 ROUTER_COUNT="$(jq 'length' "$ROUTERS_FILE")"
 readonly ROUTER_COUNT
-if (( ROUTER_COUNT != ROUTER_TOTAL )); then
-    printf 'ERROR: Incomplete router list: received %s of %s; cleanup aborted.\n' \
-        "$ROUTER_COUNT" "$ROUTER_TOTAL" >&2
-    echo "       The configuration may just have changed. Please try again." >&2
-    exit 1
-fi
+TCP_ROUTER_COUNT="$(jq 'length' "$TCP_ROUTERS_FILE")"
+readonly TCP_ROUTER_COUNT
 if (( ROUTER_COUNT == 0 )); then
     echo "ERROR: Traefik reports zero routers; cleanup aborted." >&2
     exit 1
 fi
 
-# Extract every backtick-quoted hostname from Host(), including rules with
-# multiple Host() arguments. HostRegexp() rules are deliberately excluded.
-jq -r '
-    .[].rule // empty
-    | scan("Host\\([^)]*\\)")
-    | scan("`[^`]+`")
-    | ltrimstr("`")
-    | rtrimstr("`")
-' "$ROUTERS_FILE" \
+# Extract every quoted name from the given matcher, including matchers with
+# multiple arguments. Like Traefik, accept any letter case, whitespace before
+# the parenthesis, and both backticks and double quotes.
+# shellcheck disable=SC2016
+readonly MATCHER_NAMES='
+    def matcher_names($matcher):
+        (.rule // "")
+        | scan("(?i)\\b(?:" + $matcher + ")\\s*\\([^)]*\\)")
+        | scan("`[^`]+`|\"[^\"]+\"")
+        | .[1:-1];
+'
+
+# HostHeader() is an alias of Host() in the Traefik v2 rule syntax.
+# HostRegexp() rules are deliberately excluded.
+jq -r "$MATCHER_NAMES"'.[] | matcher_names("Host|HostHeader")' "$ROUTERS_FILE" \
     | tr '[:upper:]' '[:lower:]' \
     | sort -u > "$ACTIVE"
 
@@ -263,23 +290,47 @@ if (( TRAEFIK_HOST_COUNT == 0 )); then
     exit 1
 fi
 
+# Certificates are also requested for the names in tls.domains and for the
+# HostSNI() names of TCP routers. HostSNI(`*`) is a catch-all, not a name.
+jq -rs "$MATCHER_NAMES"'
+    (.[][] | .tls.domains[]? | .main, .sans[]?),
+    (.[1][] | matcher_names("HostSNI"))
+    | strings
+    | select(. != "" and . != "*")
+' "$ROUTERS_FILE" "$TCP_ROUTERS_FILE" \
+    | tr '[:upper:]' '[:lower:]' \
+    | sort -u > "$OTHER_NAMES"
+OTHER_COUNT="$(wc -l < "$OTHER_NAMES" | tr -d ' ')"
+readonly OTHER_COUNT
+
 PRESERVE_COUNT=0
 if [[ -f "$PRESERVE_FILE" ]]; then
-    grep -vE '^[[:space:]]*(#|$)' "$PRESERVE_FILE" \
-        | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' \
+    if ! sed 's/#.*$//;s/^[[:space:]]*//;s/[[:space:]]*$//;/^$/d' "$PRESERVE_FILE" \
         | tr '[:upper:]' '[:lower:]' \
-        | sort -u > "$PRESERVED_DOMAINS" || true
-
-    PRESERVE_COUNT="$(wc -l < "$PRESERVED_DOMAINS" | tr -d ' ')"
-    if (( PRESERVE_COUNT > 0 )); then
-        cat "$PRESERVED_DOMAINS" >> "$ACTIVE"
-        sort -u -o "$ACTIVE" "$ACTIVE"
+        | sort -u > "$PRESERVED_DOMAINS"; then
+        echo "ERROR: The preserve file could not be read." >&2
+        exit 1
     fi
+
+    # An entry that is not a DNS name never matches and would protect nothing.
+    if INVALID_ENTRIES="$(grep -vE '^(\*\.)?[a-z0-9_-]+(\.[a-z0-9_-]+)*$' "$PRESERVED_DOMAINS")"; then
+        printf 'ERROR: Invalid entries in the preserve file:\n%s\n' "$INVALID_ENTRIES" >&2
+        echo "       Enter one exact DNS name per line." >&2
+        exit 1
+    fi
+    PRESERVE_COUNT="$(wc -l < "$PRESERVED_DOMAINS" | tr -d ' ')"
+elif [[ "$MODE" == "delete" ]]; then
+    printf 'ERROR: Preserve file not found; cleanup aborted:\n       %s\n' "$PRESERVE_FILE" >&2
+    echo "       Check the path, or create an empty file if nothing needs protection." >&2
+    exit 1
 else
+    : > "$PRESERVED_DOMAINS"
     echo
     printf 'WARNING: Preserve file not found:\n         %s\n' "$PRESERVE_FILE" >&2
-    echo "Continuing without manually preserved domains." >&2
+    echo "Continuing without manually preserved domains; --delete will refuse." >&2
 fi
+
+sort -u -o "$ACTIVE" "$ACTIVE" "$OTHER_NAMES" "$PRESERVED_DOMAINS"
 
 ACTIVE_COUNT="$(wc -l < "$ACTIVE" | tr -d ' ')"
 readonly ACTIVE_COUNT
@@ -289,7 +340,7 @@ readonly ACTIVE_COUNT
 REGEXP_ROUTERS="$(
     jq -r '
         .[]
-        | select((.rule // "") | test("HostRegexp"))
+        | select((.rule // "") | test("HostRegexp"; "i"))
         | [.name, .rule, (.tls.certResolver // "none")]
         | @tsv
     ' "$ROUTERS_FILE"
@@ -346,7 +397,9 @@ echo
 echo "Summary"
 echo "-------"
 printf "Traefik routers:            %s\n" "$ROUTER_COUNT"
+printf "Traefik TCP routers:        %s\n" "$TCP_ROUTER_COUNT"
 printf "Active Host() domains:      %s\n" "$TRAEFIK_HOST_COUNT"
+printf "TLS and TCP names:          %s\n" "$OTHER_COUNT"
 printf "Preserved domains:          %s\n" "$PRESERVE_COUNT"
 printf "Effective protected names:  %s\n" "$ACTIVE_COUNT"
 if (( PROTECT_WILDCARDS )); then
@@ -532,9 +585,17 @@ if ! docker start "$TRAEFIK_CONTAINER" >/dev/null; then
     fail "Traefik did not start with the cleaned ACME store."
 fi
 
-sleep 3
-if [[ "$(docker inspect -f '{{.State.Running}}' "$TRAEFIK_CONTAINER")" != "true" ]]; then
-    fail "Traefik is not running after restart."
+echo "Waiting for the Traefik API..."
+TRAEFIK_READY=0
+for (( attempt = 0; attempt < READY_ATTEMPTS; attempt++ )); do
+    sleep 2
+    if docker exec "$TRAEFIK_CONTAINER" wget -q -T 5 -O- "$OVERVIEW_URL" >/dev/null 2>&1; then
+        TRAEFIK_READY=1
+        break
+    fi
+done
+if (( ! TRAEFIK_READY )); then
+    fail "The Traefik API does not respond after the restart."
 fi
 
 # The new store is installed and validated; late interrupts no longer roll back.
@@ -543,11 +604,19 @@ STORE_REPLACED=0
 
 # Optional retention for the timestamped backups; "0" keeps everything.
 if (( KEEP_BACKUPS > 0 )); then
-    # shellcheck disable=SC2012
-    mapfile -t old_backups < <(
-        ls -1t -- "$ACME_FILE".bak-* 2>/dev/null \
-            | tail -n +"$(( KEEP_BACKUPS + 1 ))"
-    )
+    # The timestamp in the name decides. The modification time is copied from
+    # the store and may be old. The new backup is never a candidate.
+    old_backups=()
+    for file in "$ACME_FILE".bak-[0-9]*-[0-9]*; do
+        if [[ "$file" != "$BACKUP" && -f "$file" ]]; then
+            old_backups+=("$file")
+        fi
+    done
+    prune_count=$(( ${#old_backups[@]} - KEEP_BACKUPS + 1 ))
+    if (( prune_count < 0 )); then
+        prune_count=0
+    fi
+    old_backups=("${old_backups[@]:0:prune_count}")
     if (( ${#old_backups[@]} > 0 )); then
         echo
         echo "Pruning old backups (keeping $KEEP_BACKUPS):"

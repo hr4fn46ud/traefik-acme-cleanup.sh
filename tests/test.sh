@@ -49,17 +49,23 @@ case "$1" in
         url="${*: -1}"
         case "$url" in
             */api/overview)
-                jq --arg fake "${FAKE_ROUTER_TOTAL:-}" \
-                    '{http: {routers: {total: (if $fake == "" then length else ($fake | tonumber) end)}}}' \
+                if [[ -n "${API_DOWN_AFTER_START:-}" ]] && grep -q '^start ' "$DOCKER_LOG"; then
+                    exit 1
+                fi
+                jq --arg fake "${FAKE_ROUTER_TOTAL:-}" --slurpfile tcp "$TCP_ROUTERS_FIXTURE" \
+                    '{http: {routers: {total: (if $fake == "" then length else ($fake | tonumber) end)}},
+                      tcp: {routers: {total: ($tcp[0] | length)}}}' \
                     "$ROUTERS_FIXTURE"
                 ;;
             *)
+                fixture="$ROUTERS_FIXTURE"
+                [[ "$url" == */api/tcp/* ]] && fixture="$TCP_ROUTERS_FIXTURE"
                 page=1
                 per_page=100
                 [[ "$url" =~ [?\&]page=([0-9]+) ]] && page="${BASH_REMATCH[1]}"
                 [[ "$url" =~ per_page=([0-9]+) ]] && per_page="${BASH_REMATCH[1]}"
                 jq --argjson page "$page" --argjson size "$per_page" \
-                    '.[(($page - 1) * $size):($page * $size)]' "$ROUTERS_FIXTURE"
+                    '.[(($page - 1) * $size):($page * $size)]' "$fixture"
                 ;;
         esac
         ;;
@@ -99,6 +105,8 @@ export PATH="$TEST_DIR/bin:$PATH"
 export DOCKER_LOG="$TEST_DIR/docker.log"
 export DOCKER_STATE="$TEST_DIR/docker.state"
 export ROUTERS_FIXTURE="$FIXTURES/routers.json"
+export TCP_ROUTERS_FIXTURE="$TEST_DIR/tcp-routers.json"
+printf '[]\n' > "$TCP_ROUTERS_FIXTURE"
 printf 'true\n' > "$DOCKER_STATE"
 : > "$DOCKER_LOG"
 
@@ -119,7 +127,7 @@ assert_contains "$TEST_DIR/help.txt" "Usage:"
 assert_contains "$TEST_DIR/help.txt" "--dry-run"
 assert_contains "$TEST_DIR/help.txt" "TRAEFIK_API_URL"
 
-assert_contains <(bash "$SCRIPT" --version) "1.1.1"
+assert_contains <(bash "$SCRIPT" --version) "1.1.2"
 
 # ------------------------------------------------------------ argument parsing
 
@@ -267,12 +275,13 @@ assert_contains "$case_dir/output.txt" "Pruning old backups (keeping 2)"
 : > "$DOCKER_LOG"
 printf 'true\n' > "$DOCKER_STATE"
 case_dir="$(run_case safety)"
+: > "$case_dir/empty-preserve.txt"
 cat > "$case_dir/routers.json" <<'EOF'
 [{"name":"unknown@docker","rule":"Host(`unknown.example.com`)","tls":{"certResolver":"letsencrypt"}}]
 EOF
 ROUTERS_FIXTURE="$case_dir/routers.json" \
 ACME_FILE="$case_dir/acme.json" \
-PRESERVE_FILE="$case_dir/missing-preserve.txt" \
+PRESERVE_FILE="$case_dir/empty-preserve.txt" \
 TRAEFIK_CONTAINER="traefik" \
 PROTECT_WILDCARDS=0 \
     bash "$SCRIPT" --delete > "$case_dir/output.txt" 2>&1 && \
@@ -289,12 +298,13 @@ fi
 : > "$DOCKER_LOG"
 printf 'true\n' > "$DOCKER_STATE"
 case_dir="$(run_case force)"
+: > "$case_dir/empty-preserve.txt"
 cat > "$case_dir/routers.json" <<'EOF'
 [{"name":"unknown@docker","rule":"Host(`unknown.example.com`)","tls":{"certResolver":"letsencrypt"}}]
 EOF
 ROUTERS_FIXTURE="$case_dir/routers.json" \
 ACME_FILE="$case_dir/acme.json" \
-PRESERVE_FILE="$case_dir/missing-preserve.txt" \
+PRESERVE_FILE="$case_dir/empty-preserve.txt" \
 TRAEFIK_CONTAINER="traefik" \
 PROTECT_WILDCARDS=0 \
     bash "$SCRIPT" --delete --force > "$case_dir/output.txt" 2>&1 \
@@ -440,5 +450,100 @@ case_dir="$(run_case permissions)"
 )
 [[ "$(cat "$case_dir/acme.json.mode")" == "-rw-------" ]] \
     || fail "Temporary store was readable by other users"
+
+# ------------------------------------------------------- active name discovery
+
+case_dir="$(run_case names)"
+jq -n '{letsencrypt: {Certificates: [$ARGS.positional[] | {domain: {main: .}}]}}' --args \
+    backtick.example.com quoted.example.com lower.example.com spaced.example.com \
+    header.example.com domain-main.example.com domain-san.example.com \
+    sni.example.com tcp-domain.example.com regexp.example.com stale.example.com \
+    > "$case_dir/acme.json"
+cat > "$case_dir/routers.json" <<'EOF'
+[
+  {"name": "a", "rule": "PathPrefix(`/x`) && (Host(`backtick.example.com`) || Host(\"Quoted.example.com\"))"},
+  {"name": "b", "rule": "host(`lower.example.com`) || HOST (`spaced.example.com`)"},
+  {"name": "c", "rule": "HostHeader(`header.example.com`)"},
+  {"name": "d", "rule": "HostRegexp(`regexp.example.com`)",
+   "tls": {"domains": [{"main": "domain-main.example.com", "sans": ["domain-san.example.com"]}]}}
+]
+EOF
+cat > "$case_dir/tcp.json" <<'EOF'
+[
+  {"name": "t1", "rule": "HostSNI(`sni.example.com`)", "tls": {}},
+  {"name": "t2", "rule": "HostSNI(`*`)", "tls": {"domains": [{"main": "tcp-domain.example.com"}]}}
+]
+EOF
+ROUTERS_FIXTURE="$case_dir/routers.json" TCP_ROUTERS_FIXTURE="$case_dir/tcp.json" \
+ACME_FILE="$case_dir/acme.json" PRESERVE_FILE="$case_dir/preserve.txt" \
+    bash "$SCRIPT" --delete > "$case_dir/output.txt" 2>&1 \
+    || fail "Name discovery run failed"
+removed="$(jq -r --slurpfile new "$case_dir/acme.json" \
+    '[.letsencrypt.Certificates[].domain.main] - [$new[0].letsencrypt.Certificates[].domain.main] | sort | join(" ")' \
+    "$case_dir"/acme.json.bak-*)"
+[[ "$removed" == "regexp.example.com stale.example.com" ]] \
+    || fail "Wrong certificates removed: $removed"
+
+# --------------------------------------------------------------- preserve file
+
+case_dir="$(run_case preserve-comment)"
+printf 'preserved.example.com\nstale.example.com # keep this\r\n' > "$case_dir/preserve.txt"
+ACME_FILE="$case_dir/acme.json" PRESERVE_FILE="$case_dir/preserve.txt" \
+    bash "$SCRIPT" > "$case_dir/output.txt" 2>&1
+assert_contains "$case_dir/output.txt" "Orphaned certificates:      0"
+
+printf 'https://stale.example.com/\n' > "$case_dir/preserve.txt"
+expect_failure "invalid preserve entry" \
+    env ACME_FILE="$case_dir/acme.json" PRESERVE_FILE="$case_dir/preserve.txt" bash "$SCRIPT"
+assert_contains "$TEST_DIR/last-failure.txt" "Invalid entries in the preserve file"
+
+: > "$DOCKER_LOG"
+expect_failure "delete without a preserve file" \
+    env ACME_FILE="$case_dir/acme.json" PRESERVE_FILE="$case_dir/missing.txt" \
+        bash "$SCRIPT" --delete --force
+assert_contains "$TEST_DIR/last-failure.txt" "Preserve file not found; cleanup aborted"
+if grep -q '^stop ' "$DOCKER_LOG"; then
+    fail "Traefik was stopped despite a missing preserve file"
+fi
+ACME_FILE="$case_dir/acme.json" PRESERVE_FILE="$case_dir/missing.txt" \
+    bash "$SCRIPT" > "$case_dir/output.txt" 2>&1 \
+    || fail "Dry run without a preserve file failed"
+
+# ------------------------------------------ new backup survives with an old mtime
+
+case_dir="$(run_case restored-store)"
+touch -d '2026-01-01 00:00:00' "$case_dir/acme.json"
+touch "$case_dir/acme.json.bak-20260201-000000" "$case_dir/acme.json.bak-manual"
+KEEP_BACKUPS=1 ACME_FILE="$case_dir/acme.json" PRESERVE_FILE="$case_dir/preserve.txt" \
+    bash "$SCRIPT" --delete > "$case_dir/output.txt" 2>&1
+[[ ! -e "$case_dir/acme.json.bak-20260201-000000" ]] || fail "Old backup was retained"
+[[ -e "$case_dir/acme.json.bak-manual" ]] || fail "Manually named backup was pruned"
+[[ "$(count_backups "$case_dir")" == "2" ]] || fail "The new backup was pruned"
+
+# -------------------------------------------------------------- symlinked store
+
+case_dir="$(run_case symlink)"
+mkdir "$case_dir/real"
+mv "$case_dir/acme.json" "$case_dir/real/store.json"
+chmod 600 "$case_dir/real/store.json"
+ln -s real/store.json "$case_dir/acme.json"
+ACME_FILE="$case_dir/acme.json" PRESERVE_FILE="$case_dir/preserve.txt" \
+    bash "$SCRIPT" --delete > "$case_dir/output.txt" 2>&1
+[[ -L "$case_dir/acme.json" ]] || fail "The symlink was replaced"
+[[ "$(jq '.letsencrypt.Certificates | length' "$case_dir/real/store.json")" == "4" ]] \
+    || fail "The symlink target was not cleaned"
+[[ "$(stat -c '%a' "$case_dir/real/store.json")" == "600" ]] || fail "Store mode changed"
+[[ -n "$(find "$case_dir/real" -type f -name 'store.json.bak-*')" ]] \
+    || fail "The backup is not a regular file"
+
+# ------------------------------------------------- API unavailable after restart
+
+: > "$DOCKER_LOG"
+case_dir="$(run_case api-down)"
+expect_failure "API down after the restart" \
+    env API_DOWN_AFTER_START=1 ACME_FILE="$case_dir/acme.json" \
+        PRESERVE_FILE="$case_dir/preserve.txt" bash "$SCRIPT" --delete
+assert_contains "$TEST_DIR/last-failure.txt" "API does not respond after the restart"
+expect_rollback "API unavailable after the restart"
 
 echo "PASS: all tests"

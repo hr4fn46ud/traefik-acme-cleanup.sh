@@ -9,7 +9,7 @@ and the script refuses to remove an unusually large share of the store.
 > only the first 100 Traefik routers and can delete active certificates in
 > larger deployments.
 
-Current version: **1.1.1**
+Current version: **1.1.2**
 
 ## The problem
 
@@ -32,7 +32,8 @@ version retains that approach and makes the workflow safer:
 
 1. Query the running Traefik container's internal HTTP API and verify that the
    router list is complete.
-2. Extract concrete names from active `Host()` router rules.
+2. Extract concrete names from active `Host()` router rules, from `tls.domains`
+   and from the `HostSNI()` rules of TCP routers.
 3. Add names from an administrator-managed preserve file.
 4. Keep certificates that contain a wildcard name, unless wildcard protection
    is explicitly disabled.
@@ -88,7 +89,7 @@ Environment overrides:
 | Variable            | Default                                          | Meaning |
 | ------------------- | ------------------------------------------------ | ------- |
 | `ACME_FILE`         | `/opt/pangolin/config/letsencrypt/acme.json`    | ACME store to clean |
-| `PRESERVE_FILE`     | `/opt/pangolin/traefik-admin-preserve.txt`       | Manually protected domains |
+| `PRESERVE_FILE`     | `/opt/pangolin/traefik-admin-preserve.txt`       | Manually protected domains, required for `--delete` |
 | `TRAEFIK_CONTAINER` | `traefik`                                        | Traefik container name |
 | `TRAEFIK_API_URL`   | `http://127.0.0.1:8080`                          | Traefik internal API base URL |
 | `PROTECT_WILDCARDS` | `1`                                              | Keep wildcard certificates automatically |
@@ -144,17 +145,19 @@ Traefik router has disappeared. Do this before touching the ACME store.
 ### 2. Protect intentionally retained names
 
 Edit `/opt/pangolin/traefik-admin-preserve.txt` and add one exact DNS name per
-line. Full-line comments and blank lines are ignored:
+line. Comments and blank lines are ignored:
 
 ```text
 # Administrative endpoint kept for later use
-admin.example.com
+admin.example.com  # inline comments work, too
 
 # Exact wildcard name as it appears in the certificate
 *.storage.example.com
 ```
 
-Entries are compared case-insensitively. Inline comments are not supported.
+Entries are compared case-insensitively. Anything that is not a DNS name, such
+as a URL, aborts the run. `--delete` requires the file to exist; create an empty
+one if nothing needs protection.
 The preserve file does not create or renew certificates; it only prevents
 matching entries from being removed from the standard store.
 
@@ -183,7 +186,7 @@ sudo ./traefik-acme-cleanup.sh --delete
 ```
 
 Traefik is briefly stopped while the validated replacement is installed. The
-script then restarts it and verifies that the container is running.
+script then restarts it and waits up to a few minutes for its API to respond.
 
 ### 5. Verify the deployment
 
@@ -206,6 +209,7 @@ still served.
 - Requires a running Traefik container and a non-empty router list
 - Reads all pages of the router list and aborts if it is incomplete
 - Aborts when no concrete `Host()` names can be discovered
+- Refuses `--delete` without a preserve file and rejects invalid entries in it
 - Removes exactly the reported certificates; certificates issued in the
   meantime are kept
 - Validates the source, generated, and installed JSON
@@ -214,7 +218,8 @@ still served.
   unless `--delete --force` is given
 - Creates a timestamped backup after stopping Traefik, so it is up to date
 - Creates temporary files readable by the owner only
-- Preserves the original owner and file mode
+- Preserves the original owner and file mode, and follows a symlinked store
+- Requires a responding Traefik API after the restart, otherwise rolls back
 - Flushes the candidate store (`sync`) before the atomic rename
 - Uses a same-filesystem temporary file and atomic rename
 - Restores the backup and attempts to restart Traefik on every failure or
@@ -235,8 +240,9 @@ Successful delete runs create a backup beside the live store:
 
 The script reports the exact path. Keep the backup until the cleaned deployment
 has been verified. By default every backup is kept; set `KEEP_BACKUPS` to a
-positive number to prune older backups automatically after successful runs
-(newest first):
+positive number to prune older backups automatically after successful runs. The
+timestamp in the file name decides; the backup just created is always kept, and
+backups with other names are ignored:
 
 ```bash
 sudo KEEP_BACKUPS=5 ./traefik-acme-cleanup.sh --delete
@@ -276,11 +282,10 @@ run output carefully before deleting.
 
 ## Limitations
 
-- Only HTTP routers are evaluated (`/api/http/routers`). Certificates used
-  exclusively by TCP or UDP entry points appear orphaned to this script;
-  protect their names in the preserve file.
-- `Host()` rule extraction covers backtick-quoted hostnames. Other rule
-  constructs are ignored by design.
+- Names are taken from `Host()` and `HostSNI()` rules and from `tls.domains` of
+  HTTP and TCP routers. Other sources are ignored, for example a
+  `defaultGeneratedCert` of a TLS store or names matched only by `HostRegexp()`.
+  Protect such names in the preserve file.
 - The script assumes Traefik writes its ACME store at
   `.letsencrypt.Certificates` inside `acme.json`, as in standard Pangolin
   deployments.
@@ -335,6 +340,16 @@ list is correct, raise the limit for this run:
 ```bash
 sudo MAX_REMOVE_PERCENT=60 ./traefik-acme-cleanup.sh --delete
 ```
+
+### `Preserve file not found; cleanup aborted`
+
+Check `PRESERVE_FILE` for a typo. If nothing needs protection, create an empty
+file at the reported path.
+
+### `The Traefik API does not respond after the restart`
+
+The original store was restored. Inspect `docker logs traefik` before trying
+again.
 
 ### `No active Host() domains were detected`
 
