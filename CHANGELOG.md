@@ -2,6 +2,30 @@
 
 All notable changes to this project are documented here.
 
+## [1.1.2] - 2027-01-02
+
+### Fixed
+
+- **Active certificates could be reported as orphaned.** `Host("...")`, other
+  letter cases such as `host(...)`, a space before the parenthesis, the v2 alias
+  `HostHeader()` and names in `tls.domains` were not recognized. Rules generated
+  by Pangolin use backticks and were not affected.
+- `KEEP_BACKUPS` could delete the backup just created, for example after a
+  restored store. The timestamp in the file name now decides, and backups with
+  other names are left alone.
+- An inline comment in the preserve file silently disabled its entry. Inline
+  comments are now supported and invalid entries abort the run.
+- A symlinked `acme.json` was replaced by a file with mode 777, and its backup
+  was only a link. The script now works on the link target.
+
+### Changed
+
+- `--delete` aborts if the preserve file does not exist. Create an empty file if
+  nothing needs protection.
+- TCP routers are evaluated, too: names in `HostSNI()` rules are protected.
+- After the restart the script waits for the Traefik API to respond and rolls
+  back if it does not.
+
 ## [1.1.1] - 2026-12-26
 
 ### Fixed
